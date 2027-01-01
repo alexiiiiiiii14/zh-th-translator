@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>中泰自动同传</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0d1126);--ink:light-dark(#141830,#f2f3fb);--soft:light-dark(#5b6080,#a9aed0);--th:#24358f;--zh:#c4162f;--line:light-dark(#dcdff0,#2b3160)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0 auto;max-width:760px;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px/1.5 "Noto Sans Thai","PingFang SC",system-ui,sans-serif}
+#log{flex:1;overflow-y:auto;padding:16px}#empty{color:var(--soft)}#empty b{display:block;font-size:32px;line-height:1.15;color:var(--ink);margin-bottom:10px}
+.row{padding:10px 0;border-bottom:1px solid var(--line)}.src{color:var(--soft);font-size:15px}.dst{font-size:24px;font-weight:600;line-height:1.35}
+.th .dst{color:light-dark(var(--th),#aab8ff)}.zh .dst{color:light-dark(var(--zh),#ff97a4)}.err{color:var(--soft);font-size:15px}
+#stat{padding:4px 16px 8px;color:var(--soft);font-size:14px;min-height:32px}
+#meter{height:6px;background:var(--line)}#meter i{display:block;height:100%;width:0;background:var(--zh)}
+details{padding:0 16px 10px}summary{min-height:44px;line-height:44px;cursor:pointer}
+label{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:6px 0}
+input,select,button{font:inherit;font-size:16px;color:inherit;background:transparent;border:1px solid var(--line);border-radius:10px;min-height:44px;padding:6px 10px}
+input[type=password]{flex:1}input[type=range]{padding:0}option{color:#141830;background:#fff}
+.b{display:flex;gap:8px;flex-wrap:wrap}#test{white-space:pre-line;font-size:14px}
+#go{min-height:104px;border:0;border-radius:0;background:var(--th);color:#fff;font-size:24px;font-weight:700}#go.on{background:var(--zh)}
+:focus-visible{outline:3px solid #f0b400;outline-offset:-3px}
+</style></head><body>
+<main id="log"><div id="empty"><b>中文泰语，直接说</b>不用切换，它自己听出是哪种话。停一下就翻成另一种，再念出来。先打开“设置”填 DeepSeek 密钥。</div></main>
+<div id="stat" role="status"></div><div id="meter"><i></i></div>
+<details id="set"><summary>设置</summary>
+<label>DeepSeek 密钥 <input id="key" type="password" placeholder="sk-..." autocomplete="off"></label>
+<label>说完停多久就翻 <select id="gap"><option value="450">0.45 秒</option><option value="650" selected>0.65 秒</option><option value="1000">1 秒</option></select></label>
+<label>朗读声音 <select id="voice"><option value="stella">女声</option><option value="tide">男声</option><option value="off">不朗读</option></select></label>
+<label>朗读速度 <input id="rate" type="range" min="0.6" max="1.3" step="0.05" value="0.85"></label>
+<div class="b"><button id="try">测试一遍</button><button id="forget">清除密钥</button></div><div id="test"></div></details>
+<button id="go">开始</button>
+<script>{
+const $=i=>document.getElementById(i),API='https://api.deepseek.com',LS='zh-th.v1';
+let on=false,ctx,stream,node,talking=false,buf=[],pre=[],quiet=0,loud=0,floor=.006,total=0,muted=false,chain=Promise.resolve(),hist=[],wake;
+const player=new Audio();
+try{const s=JSON.parse(localStorage.getItem(LS)||'{}');for(const i of['key','gap','voice','rate'])if(s[i])$(i).value=s[i]}catch{}
+if(!$('key').value)$('set').open=true;
+const save=()=>{try{localStorage.setItem(LS,JSON.stringify({key:$('key').value.trim(),gap:$('gap').value,voice:$('voice').value,rate:$('rate').value}))}catch{}};
+for(const i of['key','gap','voice','rate'])$(i).oninput=save;
+$('forget').onclick=()=>{$('key').value='';save();$('test').textContent='密钥已从这台设备清除。'};
+const say=t=>{$('stat').textContent=t};
+const why=e=>{const m=String(e?.message||e);return /^401/.test(m)?'密钥无效。':/^402/.test(m)?'DeepSeek 余额不足。':/^429|^503/.test(m)?'DeepSeek 正忙，等几秒再说。':/fetch|load failed|network/i.test(m)?'连不上 DeepSeek（断网，或它不许网页直连）。':'出错了：'+m.slice(0,120)};
+async function call(path,body,json){
+  const h={Authorization:'Bearer '+$('key').value.trim()};if(json)h['Content-Type']='application/json';
+  const r=await fetch(API+path,{method:'POST',headers:h,body:json?JSON.stringify(body):body});
+  if(!r.ok)throw new Error(r.status+' '+(await r.text().catch(()=>'')));return r}
+function wav(i16,sr){const b=new ArrayBuffer(44+i16.length*2),v=new DataView(b),w=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  w(0,'RIFF');v.setUint32(4,36+i16.length*2,true);w(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,i16.length*2,true);new Int16Array(b,44).set(i16);return new Blob([b],{type:'audio/wav'})}
+function pack(chunks,sr){const n=chunks.reduce((a,c)=>a+c.length,0),all=new Float32Array(n);let p=0;for(const c of chunks){all.set(c,p);p+=c.length}
+  const k=sr/16000,m=Math.floor(n/k),out=new Int16Array(m);for(let i=0;i<m;i++){const a=Math.floor(i*k),z=Math.max(a+1,Math.floor((i+1)*k));let s=0;for(let j=a;j<z&&j<n;j++)s+=all[j];out[i]=Math.max(-1,Math.min(1,s/(z-a)))*32767}return wav(out,16000)}
+async function hear(blob){const f=new FormData();f.append('file',blob,'speech.wav');return((await(await call('/v1/tools/asr',f)).json()).text||'').trim()}
+const isThai=t=>(t.match(/[\u0E00-\u0E7F]/g)||[]).length>(t.match(/[\u4E00-\u9FFF]/g)||[]).length*2;
+async function turn(text,onText){
+  const th=isThai(text),to=th||!/[\u4E00-\u9FFF]/.test(text)?'简体中文':'泰语',msgs=[{role:'system',content:'你是现场口译员。把用户说的话译成自然的口语'+to+'。只输出译文，不解释、不回答内容。识别可能有同音错字，按最可能的意思译，不要添加原话没有的意思。数字、人名照实保留。'}];
+  for(const h of hist.slice(-4))if(h.to===to)msgs.push({role:'user',content:h.s},{role:'assistant',content:h.o});
+  msgs.push({role:'user',content:text});
+  const r=await call('/chat/completions',{model:'deepseek-flash',messages:msgs,stream:true,max_tokens:800,thinking:{type:'disabled'}},true);
+  const rd=r.body.getReader(),d=new TextDecoder();let b='',o='';
+  for(;;){const{done,value}=await rd.read();if(done)break;b+=d.decode(value,{stream:true});let i;while((i=b.indexOf('\n'))>=0){const l=b.slice(0,i).trim();b=b.slice(i+1);if(!l.startsWith('data:')||l.includes('[DONE]'))continue;try{o+=JSON.parse(l.slice(5)).choices?.[0]?.delta?.content||'';onText?.(o)}catch{}}}
+  return{o:o.trim(),to}}
+async function voice(text){const r=await call('/v1/tools/tts',{text,voice_id:$('voice').value==='tide'?'tide':'stella',format:'pcm'},true),a=await r.arrayBuffer();return wav(new Int16Array(a.slice(0,a.byteLength&~1)),24000)}
+function play(blob){return new Promise(res=>{const u=URL.createObjectURL(blob),end=()=>{clearTimeout(t);URL.revokeObjectURL(u);res()},t=setTimeout(end,90000);player.onended=player.onerror=end;player.src=u;player.preservesPitch=true;player.playbackRate=+$('rate').value;player.play().catch(end)})}
+function add(){const el=document.createElement('div'),s=document.createElement('div'),o=document.createElement('div');el.className='row';s.className='src';o.className='dst';s.textContent='识别中…';el.append(s,o);$('empty')?.remove();$('log').append(el);$('log').scrollTop=1e9;return{el,s,o}}
+function utter(blob){
+  const t0=Date.now(),got=hear(blob);got.catch(()=>{});
+  chain=chain.then(async()=>{const c=add();try{
+    const text=await got;if(!text){c.el.remove();return}
+    c.s.textContent=text;c.el.className='row '+(isThai(text)?'zh':'th');
+    const r=await turn(text,x=>{c.o.textContent=x;$('log').scrollTop=1e9});hist.push({s:text,...r});
+    say('从说完到译文 '+((Date.now()-t0)/1000).toFixed(1)+' 秒');
+    if($('voice').value!=='off'&&r.o){const a=await voice(r.o);cut();muted=true;try{await play(a);await new Promise(r=>setTimeout(r,250))}finally{muted=false}}
+  }catch(e){c.o.className='err';c.o.textContent=why(e);if(c.s.textContent==='识别中…')c.s.textContent=''}})}
+function cut(){if(talking&&loud>=250)utter(pack(buf,ctx.sampleRate));talking=false;buf=[];quiet=loud=total=0}
+function feed(x){
+  let e=0;for(const v of x)e+=v*v;e=Math.sqrt(e/x.length);const ms=x.length/ctx.sampleRate*1000;
+  $('meter').firstChild.style.width=muted?'0':Math.min(100,e*700)+'%';if(muted){pre=[];return}
+  const hot=e>Math.max(.01,floor*2.8);if(!talking&&!hot)floor=floor*.95+e*.05;
+  if(!talking){pre.push(x);while(pre.length*ms>350)pre.shift();if(hot){talking=true;buf=pre;pre=[];quiet=0;loud=ms;total=0}return}
+  buf.push(x);total+=ms;if(hot){loud+=ms;quiet=0}else quiet+=ms;
+  if(quiet>=+$('gap').value||total>20000)cut()}
+async function start(){
+  if(!$('key').value.trim()){$('set').open=true;say('先填 DeepSeek 密钥。');return}
+  player.src=URL.createObjectURL(wav(new Int16Array(800),16000));player.play().catch(()=>{});
+  try{if(navigator.audioSession)navigator.audioSession.type='play-and-record'}catch{}
+  ctx=new(window.AudioContext||window.webkitAudioContext)();ctx.resume();
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}})}catch{ctx.close();say('用不了麦克风。请允许麦克风，并用 https 网址打开。');return}
+  node=ctx.createScriptProcessor(2048,1,1);node.onaudioprocess=e=>feed(new Float32Array(e.inputBuffer.getChannelData(0)));ctx.createMediaStreamSource(stream).connect(node);node.connect(ctx.destination);
+  on=true;$('go').className='on';$('go').textContent='停止';$('set').open=false;say('在听，中文泰语都行');navigator.wakeLock?.request('screen').then(w=>wake=w).catch(()=>{})}
+function stop(){cut();on=false;node.disconnect();stream.getTracks().forEach(t=>t.stop());ctx.close();wake?.release();$('go').className='';$('go').textContent='开始';say('')}
+$('go').onclick=()=>on?stop():start();
+$('try').onclick=async()=>{const T=$('test');T.textContent='测试中…';player.src=URL.createObjectURL(wav(new Int16Array(800),16000));player.play().catch(()=>{});let step='翻译';try{
+  let t=Date.now(),r=await turn('你好，请问这个多少钱？');T.textContent='翻译正常：'+r.o+'（'+(Date.now()-t)+' 毫秒）';
+  step='朗读';t=Date.now();const a=await voice(r.o);T.textContent+='\n朗读正常（'+(Date.now()-t)+' 毫秒）';
+  step='识别';t=Date.now();const s=await hear(a);T.textContent+='\n识别正常：'+s+'（'+(Date.now()-t)+' 毫秒）';play(a)}catch(e){T.textContent+='\n'+step+'没通过：'+why(e)}};
+}</script></body></html>
